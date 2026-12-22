@@ -1,26 +1,49 @@
-import 'dotenv/config';import express from 'express';import path from 'node:path';import{fileURLToPath}from'node:url';import{schedule}from'./scheduler.js';
-const app=express();app.use(express.json());const root=path.dirname(fileURLToPath(import.meta.url));
-function fallback(text){const s=text.toLowerCase();return{teacher:s.includes('patil')?'Patil':s.includes('deshmukh')?'Deshmukh':null,room:s.includes('lab 2')?'Lab 2':s.match(/room\s*\d+/i)?.[0]||null,after:/after\s*11|afternoon|later/.test(s),start:Number(s.match(/from\s*(\d{1,2})/i)?.[1])||null,reason:text}}
-async function interpret(text){
- const model=process.env.GEMINI_MODEL||'gemini-3.8-flash';
- const useFallback=(category,status,description)=>{
-  console.error(`[Gemini] category=${category} status=${status??'n/a'} model=${model} failure=${description}; deterministicFallback=true`);
-  return{...fallback(text),mode:'fallback',aiError:category};
- };
- if(!process.env.GEMINI_API_KEY)return useFallback('missing_key',undefined,'GEMINI_API_KEY is not configured');
-  const configured=Number(process.env.GEMINI_TIMEOUT_MS);const timeoutMs=Number.isFinite(configured)&&configured>=1000?configured:30000;
-  const controller=new AbortController();const timer=setTimeout(()=>controller.abort(new Error('Gemini request timeout')),timeoutMs);let r;
-  try{
-  r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{method:'POST',signal:controller.signal,headers:{'Content-Type':'application/json','x-goog-api-key':process.env.GEMINI_API_KEY},body:JSON.stringify({contents:[{parts:[{text:`Return JSON only: {"teacher": string|null,"room":string|null,"after":boolean,"start":number|null,"reason":string}. Parse disruption: ${text}`}]}],generationConfig:{responseMimeType:'application/json'}})});
-  if(!r.ok){const status=r.status;const category=status===401||status===403?'authentication':status===404?'model_not_found':status===429?'quota_or_rate_limit':status>=500&&status<=599?'gemini_server_error':'http_error';return useFallback(category,status,`Gemini returned HTTP ${status}`)}
-  let j;try{j=await r.json()}catch{return useFallback('invalid_response',r.status,'response was not valid JSON')}
-  const raw=j?.candidates?.[0]?.content?.parts?.[0]?.text;if(typeof raw!=='string')return useFallback('invalid_response',r.status,'response did not contain candidate text');
-  let parsed;try{parsed=JSON.parse(raw)}catch{return useFallback('invalid_response',r.status,'candidate text was malformed JSON')}
-  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return useFallback('invalid_response',r.status,'candidate JSON had an unexpected structure');
-  return{...parsed,mode:'gemini'};
- }catch(e){const code=e?.cause?.code||e?.code||'';let category='network_error';if(e?.name==='AbortError'||controller.signal.aborted)category='network_timeout';else if(/^ENOTFOUND|EAI_AGAIN$/.test(code))category='dns_resolution';else if(/^ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH$/.test(code))category='connection_failure';else if(/^CERT_|^ERR_TLS|^UNABLE_TO_VERIFY_LEAF_SIGNATURE/.test(code)||/certificate|tls/i.test(e?.message||''))category='tls_error';const description=category==='network_timeout'?`request or response timed out after ${timeoutMs} ms`:category==='dns_resolution'?`DNS lookup failed (${code})`:category==='connection_failure'?`connection failed (${code})`:category==='tls_error'?`TLS negotiation/certificate failed (${code||'see runtime error'})`:String(e?.message||'fetch failed').slice(0,180);return useFallback(category,undefined,description)}finally{clearTimeout(timer)}
+import 'dotenv/config';import express from 'express';import fs from 'node:fs';import path from 'node:path';import{fileURLToPath}from'node:url';
+import{seed,parse,repair,check,span}from'./scheduler.js';
+const root=path.dirname(fileURLToPath(import.meta.url)),file=process.env.DATA_FILE||path.join(root,'data.json');
+let state=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):seed();
+const save=()=>{fs.writeFileSync(file+'.tmp',JSON.stringify(state));fs.renameSync(file+'.tmp',file)};
+const note=text=>state.notes.unshift({id:Date.now()+Math.random(),text,at:new Date().toISOString(),read:false});
+// Gemini only rephrases the message; the local parser and checks still decide.
+async function rephrase(text){
+ if(!process.env.GEMINI_API_KEY)return null;
+ try{const names=[...state.faculty,...state.rooms].map(x=>x.name);
+  const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL||'gemini-3.8-flash'}:generateContent`,{method:'POST',signal:AbortSignal.timeout(10000),headers:{'Content-Type':'application/json','x-goog-api-key':process.env.GEMINI_API_KEY},body:JSON.stringify({contents:[{parts:[{text:`Rewrite as "<name> unavailable from <hour> to <hour>" (omit times not stated; keep any day words). Names: ${names}. If unclear, reply UNCLEAR. Message: ${text}`}]}]})});
+  return (await r.json()).candidates[0].content.parts[0].text;
+ }catch{return null}
 }
-app.get('/api/health',(req,res)=>res.json({ok:true}));
-app.post('/api/disrupt',async(req,res)=>{try{const{text,entries}=req.body||{};if(!text||!Array.isArray(entries))return res.status(400).json({error:'Disruption text and timetable are required.'});const d=await interpret(text);const result=schedule(entries,d);const message=result.changes.length?`${result.changes.length} of ${result.affected.length} affected classes resolved. ${d.mode==='gemini'?'Interpreted by Gemini.':'Deterministic parser used'+(d.aiError?' (Gemini unavailable)':'')+'.'} Conflicts checked against updated timetable.`:`No valid solution found for ${result.failed.length||'any'} affected class(es). ${d.mode==='gemini'?'Interpreted by Gemini.':'Deterministic parser used.'}`;res.json({...result,message});}catch(e){res.status(500).json({error:e.message||'Scheduling failed.'})}});
-app.use(express.static(path.join(root,'dist')));app.get('*',(req,res)=>res.sendFile(path.join(root,'dist','index.html')));
+const app=express();app.use(express.json());
+const done=(res,extra={})=>{save();res.json({...state,...extra})};
+const fail=(res,error)=>res.status(400).json({error});
+app.get('/api/health',(q,res)=>res.json({ok:true}));
+app.get('/api/state',(q,res)=>res.json(state));
+app.post('/api/disrupt',async(req,res)=>{
+ const text=String(req.body?.text||'').trim().slice(0,500);if(!text)return fail(res,'Type what has gone wrong.');
+ let d=parse(text,state);if(d.ask){const again=await rephrase(text);if(again){const p=parse(again,state);if(!p.ask)d=p}}
+ const report={id:Date.now(),text,at:new Date().toISOString(),changes:[],failed:[]};
+ if(d.ask){report.status='Needs clarification';report.message=d.ask}
+ else{state.blocks.push(d);const out=repair(state);Object.assign(report,out);
+  const n=out.changes.length,m=out.failed.length;
+  report.status=m?(n?'Partially resolved':'Unresolved'):'Resolved';
+  report.message=m?`No solution for: ${out.failed.map(e=>`${e.cls} ${e.subject} (${span(e.time)})`).join(', ')}.`:n?`${n} class(es) rescheduled.`:'No classes affected.';
+  out.changes.forEach(c=>note(c.notice));out.failed.forEach(e=>note(`${e.cls}: ${e.subject} at ${span(e.time)} could not be rescheduled.`))}
+ state.reports.unshift(report);done(res,{report});
+});
+app.post('/api/entry',(req,res)=>{
+ const old=state.entries.find(e=>e.id===req.body.id);if(!old)return fail(res,'Class not found.');
+ const e={...old,time:Number(req.body.time),teacher:req.body.teacher,room:req.body.room,changed:true};
+ const errors=check(state,e,old);if(errors.length)return fail(res,errors.join(', '));
+ state.entries=state.entries.map(x=>x.id===e.id?e:x);note(`${e.cls}: ${e.subject} is now ${span(e.time)} in ${e.room} with ${e.teacher}.`);done(res);
+});
+app.post('/api/resource',(req,res)=>{
+ const{kind,name,type='',from,to,remove}=req.body;if(!['faculty','rooms'].includes(kind)||!name?.trim())return fail(res,'Name is required.');
+ if(remove){if(state.entries.some(e=>e.teacher===name||e.room===name))return fail(res,`${name} is still on the timetable. Reassign those classes first.`);state[kind]=state[kind].filter(x=>x.name!==name)}
+ else{if([...state.faculty,...state.rooms].some(x=>x.name.toLowerCase()===name.trim().toLowerCase()))return fail(res,'That name already exists.');
+  if(!(+from<+to))return fail(res,'Free period end must be after start.');if(kind==='rooms'&&!['classroom','lab'].includes(type))return fail(res,'Choose a room type.');
+  state[kind].push({name:name.trim(),type,free:[[+from,+to]]})}
+ done(res);
+});
+app.post('/api/read',(q,res)=>{state.notes.forEach(n=>n.read=true);done(res)});
+app.post('/api/reset',(q,res)=>{state=seed();done(res)});
+app.use(express.static(path.join(root,'dist')));app.get('*',(q,res)=>res.sendFile(path.join(root,'dist','index.html')));
 app.listen(process.env.PORT||3000,()=>console.log(`ClassRescue listening on ${process.env.PORT||3000}`));

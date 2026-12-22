@@ -1,0 +1,10 @@
+import test from'node:test';import assert from'node:assert/strict';import{seed,parse,repair,check}from'./scheduler.js';
+const run=(s,t)=>{const d=parse(t,s);assert.ok(!d.ask,d.ask);s.blocks.push(d);return repair(s)};
+test('sample scenario, then second disruption',()=>{const s=seed();
+ const a=run(s,'Patil sir won’t be there post 11');assert.deepEqual(a.changes.map(c=>[c.id,c.after.teacher]),[[3,'Joshi']]);
+ const b=run(s,'Lab 2 PCs are down today');assert.deepEqual([b.changes[0].after.time,b.changes[0].after.room],[12,'Lab 1']);
+ assert.equal(s.entries.find(e=>e.id===3).teacher,'Joshi');
+ for(const e of s.entries)assert.ok(!check(s,e,e).some(x=>x.includes('clash')));
+ const c=run(s,'Joshi is on leave');assert.ok(c.changes.some(x=>x.id===3&&x.after.teacher==='Deshmukh'));assert.ok(c.failed.some(e=>e.id===4)||c.changes.some(x=>x.id===4))});
+test('no solution is admitted',()=>{const s=seed();run(s,'Lab 1 is down');assert.equal(run(s,'Lab 2 is down').failed[0].id,2)});
+test('unclear messages ask',()=>{for(const t of ['sir is on leave','Patil sir is away later','Patil is on leave tomorrow'])assert.ok(parse(t,seed()).ask,t)});
